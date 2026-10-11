@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import okhttp3.OkHttpClient
@@ -41,6 +42,7 @@ class NodeServerService : Service() {
         private const val TAG = "NodeServerService"
         const val CHANNEL_ID = "stronghold_server_channel"
         const val NOTIFICATION_ID = 1001
+        private const val WAKE_LOCK_TAG = "stronghold::nodeServer"
 
         const val ACTION_START = "com.paper.stronghold.START_SERVER"
         const val ACTION_STOP = "com.paper.stronghold.STOP_SERVER"
@@ -99,6 +101,38 @@ class NodeServerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    /**
+     * Keeps the CPU awake while the embedded Node server runs. Without it the device enters Doze on
+     * screen-off, the event loop freezes and every connected player drops — the manifest asks for
+     * WAKE_LOCK but nothing used to take it. Partial, so the screen itself stays off.
+     */
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private fun acquireServerWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                setReferenceCounted(false)
+                // Bounded so a crash that skips onDestroy cannot hold the CPU forever.
+                acquire(12 * 60 * 60 * 1000L)
+            }
+            Log.i(TAG, "Server wake lock acquired")
+        } catch (e: Exception) {
+            Log.w(TAG, "Wake lock refused: ${e.message}")
+            wakeLock = null
+        }
+    }
+
+    private fun releaseServerWakeLock() {
+        try {
+            wakeLock?.takeIf { it.isHeld }?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "Wake lock release caught: ${e.message}")
+        }
+        wakeLock = null
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -120,6 +154,7 @@ class NodeServerService : Service() {
 
         isStopped.set(false)
         isRunning.set(true)
+        acquireServerWakeLock()
 
         try {
             val notification = buildNotification("正在启动作战模拟服务…")
@@ -146,6 +181,7 @@ class NodeServerService : Service() {
             addLog("[ERROR] $msg")
             isStopped.set(true)
             isRunning.set(false)
+            releaseServerWakeLock()
             notifyServerFailed(msg)
             return
         }
@@ -165,6 +201,7 @@ class NodeServerService : Service() {
             addLog("[ERROR] $msg")
             isStopped.set(true)
             isRunning.set(false)
+            releaseServerWakeLock()
             notifyServerFailed(msg)
             return
         }
@@ -217,6 +254,7 @@ class NodeServerService : Service() {
 
                 isRunning.set(false)
                 isStopped.set(true)
+                releaseServerWakeLock()
                 Log.i(TAG, "In-process Node engine stopped with code $exitCode")
                 addLog("[EXIT] Node server stopped with code $exitCode")
                 notifyServerExited(exitCode)
@@ -226,6 +264,7 @@ class NodeServerService : Service() {
             } catch (t: Throwable) {
                 isRunning.set(false)
                 isStopped.set(true)
+                releaseServerWakeLock()
                 val msg = "In-process Node execution failed: ${t.message}"
                 Log.e(TAG, msg, t)
                 addLog("[ERROR] $msg")
@@ -319,6 +358,7 @@ class NodeServerService : Service() {
     private fun stopNodeServer() {
         isStopped.set(true)
         isRunning.set(false)
+        releaseServerWakeLock()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
