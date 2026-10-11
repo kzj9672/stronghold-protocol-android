@@ -43,3 +43,9 @@ desktop.ini
 .idea/
 .vscode/
 .claude/
+
+# Android port: local toolchain, build output, generated payload
+/.tools/
+/dist/
+/android/app/build/
+/android/.gradle/
