@@ -34,6 +34,8 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "stronghold_prefs"
         private const val KEY_SERVER_MODE = "server_mode" // "local" or "remote"
         private const val KEY_REMOTE_URL = "remote_url"
+        private const val KEY_REMOTE_HISTORY = "remote_history" // "\n"-joined, most recent first
+        private const val REMOTE_HISTORY_MAX = 8
         private val IP_V4 = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
         private const val ROOM_CODE_MAX = 8
         private const val KEY_BOARD_MODE = "board_mode"   // "3d" or "2d"
@@ -257,12 +259,16 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 layoutLoading.visibility = View.GONE
                 layoutFailedActions.visibility = View.GONE
+                // A remote address earns its slot in the list only by actually serving a page.
+                pendingRememberUrl?.let { rememberRemoteUrl(it) }
+                pendingRememberUrl = null
                 scheduleBlankScreenWatchdog()
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
+                    pendingRememberUrl = null
                     showConnectionError("连接不上这个地址。\n自己开服请改选「本机单人」或「同一 Wi-Fi」；连电脑则确认在同一网络 / 同一加速器房间。")
                 }
             }
@@ -588,6 +594,8 @@ class MainActivity : AppCompatActivity() {
         val tvLocalIpHint = dialogView.findViewById<TextView>(R.id.tvLocalIpHint)
         val etAddress = dialogView.findViewById<EditText>(R.id.etServerAddress)
         val tvUrlPreview = dialogView.findViewById<TextView>(R.id.tvUrlPreview)
+        val tvSavedTitle = dialogView.findViewById<TextView>(R.id.tvSavedTitle)
+        val llSaved = dialogView.findViewById<LinearLayout>(R.id.llSavedAddresses)
         val boardBlock = dialogView.findViewById<View>(R.id.boardBlock)
         val rbBoard3D = dialogView.findViewById<RadioButton>(R.id.rbBoard3D)
         val rbBoard2D = dialogView.findViewById<RadioButton>(R.id.rbBoard2D)
@@ -645,6 +653,9 @@ class MainActivity : AppCompatActivity() {
             val remote = picked == "remote"
             etAddress.visibility = if (remote) View.VISIBLE else View.GONE
             tvUrlPreview.visibility = if (remote) View.VISIBLE else View.GONE
+            val showSaved = remote && remoteHistory().isNotEmpty()
+            tvSavedTitle.visibility = if (showSaved) View.VISIBLE else View.GONE
+            llSaved.visibility = if (showSaved) View.VISIBLE else View.GONE
             if (remote) preview()
         }
 
@@ -656,6 +667,25 @@ class MainActivity : AppCompatActivity() {
         })
 
         val dialog = AlertDialog.Builder(this).setView(dialogView).create()
+
+        /**
+         * Connect to a saved address the same way Apply does, so a tap on the list behaves exactly like
+         * typing it in and confirming. The address is already normalised, but re-check it: an entry the
+         * player saved by hand could have gone stale in prefs.
+         */
+        fun connectRemoteUrl(rawUrl: String) {
+            val url = normalizeServerUrl(rawUrl)
+            if (url == null) {
+                Toast.makeText(this, "请填写房主地址，形如 100.127.8.41:3000", Toast.LENGTH_SHORT).show()
+                return
+            }
+            prefs.edit().putString(KEY_SERVER_MODE, "remote").putString(KEY_REMOTE_URL, url).apply()
+            pendingRememberUrl = url
+            dialog.dismiss()
+            loadServerUrl(url)
+        }
+        renderSavedAddresses(llSaved) { connectRemoteUrl(it) }
+
         btnShowLogs.setOnClickListener { showLogsAndDiagnosticsDialog() }
         btnFirstRunSolo.setOnClickListener {
             // Deliberately stores nothing: a player who backs out of choosing gets asked again.
@@ -676,6 +706,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 editor.putString(KEY_SERVER_MODE, "remote").putString(KEY_REMOTE_URL, url)
                 editor.apply()
+                // Remembered only once the page loads; see onPageFinished.
+                pendingRememberUrl = url
                 dialog.dismiss()
                 loadServerUrl(url)
             } else {
@@ -688,6 +720,75 @@ class MainActivity : AppCompatActivity() {
 
         paint()
         dialog.show()
+    }
+
+    /**
+     * The address Apply is about to connect to, remembered only once the page actually finishes loading:
+     * a typo or an unreachable host must not take a slot in the list the player taps next time.
+     */
+    private var pendingRememberUrl: String? = null
+
+    /** Saved server addresses, most recent first. */
+    private fun remoteHistory(): List<String> =
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_REMOTE_HISTORY, "")
+            .orEmpty().split('\n').filter { it.isNotBlank() }
+
+    private fun rememberRemoteUrl(url: String) {
+        val kept = (listOf(url) + remoteHistory().filter { it != url }).take(REMOTE_HISTORY_MAX)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_REMOTE_HISTORY, kept.joinToString("\n"))
+            .apply()
+    }
+
+    private fun forgetRemoteUrl(url: String) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_REMOTE_HISTORY, remoteHistory().filter { it != url }.joinToString("\n"))
+            .apply()
+    }
+
+    /** One row per saved address: the row connects, the ✕ drops just that entry. */
+    private fun renderSavedAddresses(container: LinearLayout, onPick: (String) -> Unit) {
+        container.removeAllViews()
+        val saved = remoteHistory()
+        if (saved.isEmpty()) {
+            container.visibility = View.GONE
+            return
+        }
+        container.visibility = View.VISIBLE
+        val pad = (10 * resources.displayMetrics.density).toInt()
+        for (url in saved) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                setPadding(pad, pad, pad / 2, pad)
+                setBackgroundColor(0xFF131817.toInt())
+            }
+            val label = TextView(this).apply {
+                text = url
+                setTextColor(0xFF4ED8AF.toInt())
+                textSize = 13f
+                isSingleLine = true
+                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val remove = TextView(this).apply {
+                text = "✕"
+                setTextColor(0xFF8A9A94.toInt())
+                textSize = 14f
+                setPadding(pad, 0, pad, 0)
+                contentDescription = getString(R.string.btn_cancel)
+            }
+            row.setOnClickListener { onPick(url) }
+            row.setOnLongClickListener { forgetRemoteUrl(url); renderSavedAddresses(container, onPick); true }
+            remove.setOnClickListener {
+                // The remove target sits inside the row, so it must not also trigger the row's connect.
+                forgetRemoteUrl(url)
+                renderSavedAddresses(container, onPick)
+            }
+            row.addView(label)
+            row.addView(remove)
+            container.addView(row)
+        }
     }
 
     /**
